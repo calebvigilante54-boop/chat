@@ -1,253 +1,71 @@
-import SwiftUI
-import Security
+name: Build iOS IPA
 
-@main
-struct AdultChatApp: App {
-    var body: some Scene {
-        WindowGroup {
-            ChatView()
-        }
-    }
-}
+'on':
+  workflow_dispatch:
 
-struct Message: Identifiable, Codable {
-    var id = UUID()
-    let role: String
-    let content: String
-}
+jobs:
+  build:
+    runs-on: macos-latest
 
-struct ChatRequest: Encodable {
-    let messages: [Message]
-}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
 
-struct ChatResponse: Decodable {
-    let reply: String
-}
+      - name: Find Xcode container and scheme
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
 
-enum Keychain {
-    private static let service = "AdultChat"
-    private static let account = "api-key"
+          WORKSPACE="$(find . -maxdepth 5 -name '*.xcworkspace' -print -quit)"
+          PROJECT="$(find . -maxdepth 5 -name '*.xcodeproj' -print -quit)"
 
-    static func save(_ value: String) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
+          if [ -n "$WORKSPACE" ]; then
+            CONTAINER_FLAG="-workspace"
+            CONTAINER="$WORKSPACE"
+          elif [ -n "$PROJECT" ]; then
+            CONTAINER_FLAG="-project"
+            CONTAINER="$PROJECT"
+          else
+            echo "No .xcodeproj or .xcworkspace found in the repository."
+            exit 1
+          fi
 
-        SecItemDelete(query as CFDictionary)
+          SCHEME="$(xcodebuild "$CONTAINER_FLAG" "$CONTAINER" -list -json \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); k="workspace" if "workspace" in d else "project"; print(d[k]["schemes"][0])')"
 
-        var item = query
-        item[kSecValueData as String] = Data(value.utf8)
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+          echo "container_flag=$CONTAINER_FLAG" >> "$GITHUB_OUTPUT"
+          echo "container=$CONTAINER" >> "$GITHUB_OUTPUT"
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
 
-        let status = SecItemAdd(item as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
-        }
-    }
+      - name: Build app
+        shell: bash
+        run: |
+          set -o pipefail
+          xcodebuild \
+            "${{ steps.project.outputs.container_flag }}" \
+            "${{ steps.project.outputs.container }}" \
+            -scheme "${{ steps.project.outputs.scheme }}" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO
 
-    static func load() -> String {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -print -quit)"
+          if [ -z "$APP_PATH" ]; then
+            echo "Build succeeded but no .app was found."
+            exit 1
+          fi
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          ditto -c -k --sequesterRsrc --keepParent Payload Unsigned.ipa
 
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return "" }
-
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    static func delete() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        SecItemDelete(query as CFDictionary)
-    }
-}
-
-@MainActor
-final class ChatModel: ObservableObject {
-    @Published var messages = [
-        Message(role: "assistant", content: "Hi! I’m an AI companion, not a real person.")
-    ]
-    @Published var apiKey = Keychain.load()
-    @Published var isLoading = false
-    @Published var statusText: String?
-
-    func saveAPIKey() {
-        do {
-            try Keychain.save(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
-            statusText = "API key saved in Keychain."
-        } catch {
-            statusText = "Could not save the API key."
-        }
-    }
-
-    func removeAPIKey() {
-        Keychain.delete()
-        apiKey = ""
-        statusText = "API key removed."
-    }
-
-    func send(_ input: String) async {
-        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard !text.isEmpty, !isLoading else { return }
-        guard !key.isEmpty else {
-            statusText = "Enter and save your API key first."
-            return
-        }
-
-        messages.append(Message(role: "user", content: text))
-        isLoading = true
-        statusText = nil
-        defer { isLoading = false }
-
-        do {
-            // Replace with your provider or backend endpoint.
-            guard let url = URL(string: "https://YOUR-BACKEND.example.com/chat") else {
-                throw URLError(.badURL)
-            }
-
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            request.httpBody = try JSONEncoder().encode(
-                ChatRequest(messages: Array(messages.suffix(20)))
-            )
-
-            let (data, response) = try await URLSession.shared.data(for: request)
-
-            guard let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode) else {
-                throw URLError(.badServerResponse)
-            }
-
-            let result = try JSONDecoder().decode(ChatResponse.self, from: data)
-            messages.append(Message(role: "assistant", content: result.reply))
-        } catch {
-            statusText = "Request failed. Check the endpoint, key, and connection."
-        }
-    }
-}
-
-struct ChatView: View {
-    @StateObject private var model = ChatModel()
-    @State private var draft = ""
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                VStack(spacing: 8) {
-                    HStack {
-                        SecureField("Enter API key", text: $model.apiKey)
-                            .textFieldStyle(.roundedBorder)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-
-                        Button("Save") {
-                            model.saveAPIKey()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-
-                    if let status = model.statusText {
-                        Text(status)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    Text("Adults only • AI, not a real person")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding()
-
-                Divider()
-
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(spacing: 12) {
-                            ForEach(model.messages) { message in
-                                HStack {
-                                    if message.role == "user" { Spacer(minLength: 48) }
-
-                                    Text(message.content)
-                                        .textSelection(.enabled)
-                                        .padding(12)
-                                        .foregroundStyle(
-                                            message.role == "user" ? .white : .primary
-                                        )
-                                        .background(
-                                            message.role == "user"
-                                                ? Color.accentColor
-                                                : Color.gray.opacity(0.2)
-                                        )
-                                        .clipShape(RoundedRectangle(cornerRadius: 16))
-
-                                    if message.role != "user" { Spacer(minLength: 48) }
-                                }
-                                .id(message.id)
-                            }
-
-                            if model.isLoading {
-                                ProgressView("Thinking…")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                        .padding()
-                    }
-                    .onChange(of: model.messages.count) {
-                        if let last = model.messages.last {
-                            withAnimation {
-                                proxy.scrollTo(last.id, anchor: .bottom)
-                            }
-                        }
-                    }
-                }
-
-                HStack(alignment: .bottom, spacing: 8) {
-                    TextField("Message", text: $draft, axis: .vertical)
-                        .textFieldStyle(.roundedBorder)
-                        .lineLimit(1...5)
-
-                    Button {
-                        let text = draft
-                        draft = ""
-                        Task { await model.send(text) }
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.largeTitle)
-                    }
-                    .disabled(
-                        draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || model.isLoading
-                    )
-                    .accessibilityLabel("Send message")
-                }
-                .padding()
-            }
-            .navigationTitle("AI Companion")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Remove key", role: .destructive) {
-                        model.removeAPIKey()
-                    }
-                    .font(.caption)
-                }
-            }
-        }
-    }
-}
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Unsigned-IPA
+          path: Unsigned.ipa
